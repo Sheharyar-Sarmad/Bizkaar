@@ -9,6 +9,9 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@clerk/nextjs": "^7.15.3",
+    "@getbrevo/brevo": "^6.4.0",
+    "@sentry/nextjs": "^11.28.0",
     "cloudinary": "^2.12.0",
     "ioredis": "^6.2.0",
     "kafkajs": "^2.2.4",
