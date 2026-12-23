@@ -142,6 +142,9 @@ const environmentSchema = z
 
     BREVO_SENDER_EMAIL: optionalEmail,
 
+    // Brevo webhook authentication
+    BREVO_WEBHOOK_BEARER_TOKEN: optionalString,
+
     // Rate limiting
     RATE_LIMIT_ENABLED: booleanSchema.default(true),
 
@@ -403,7 +406,6 @@ type EnvironmentValues = z.infer<
  * This class contains no business logic and performs
  * no infrastructure initialization.
  */
-
 export class EnvironmentConfig {
   private static instance: EnvironmentConfig | null = null;
 
@@ -427,7 +429,6 @@ export class EnvironmentConfig {
       const errors = result.error.issues
         .map((issue) => {
           const field = issue.path.join(".");
-
           return `  - ${field}: ${issue.message}`;
         })
         .join("\n");
@@ -547,9 +548,7 @@ export class EnvironmentConfig {
   public get cloudinary() {
     return Object.freeze({
       cloudName: this.values.CLOUDINARY_CLOUD_NAME,
-
       apiKey: this.values.CLOUDINARY_API_KEY,
-
       apiSecret: this.values.CLOUDINARY_API_SECRET,
     });
   }
@@ -569,13 +568,9 @@ export class EnvironmentConfig {
   public get safepay() {
     return Object.freeze({
       environment: this.values.SAFEPAY_ENV,
-
       baseUrl: this.values.SAFEPAY_BASE_URL,
-
       apiKey: this.values.SAFEPAY_API_KEY,
-
       secretKey: this.values.SAFEPAY_SECRET_KEY,
-
       webhookSecret: this.values.SAFEPAY_WEBHOOK_SECRET,
     });
   }
@@ -603,7 +598,6 @@ export class EnvironmentConfig {
     return Object.freeze({
       publishableKey:
         this.values.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY,
-
       secretKey: this.values.CLERK_SECRET_KEY,
     });
   }
@@ -640,9 +634,7 @@ export class EnvironmentConfig {
   public get brevo() {
     return Object.freeze({
       apiKey: this.values.BREVO_API_KEY,
-
       senderName: this.values.BREVO_SENDER_NAME,
-
       senderEmail: this.values.BREVO_SENDER_EMAIL,
     });
   }
@@ -655,6 +647,17 @@ export class EnvironmentConfig {
     );
   }
 
+  /**
+   * Secret used to authenticate incoming Brevo webhooks.
+   *
+   * Optional at configuration level so the application can start
+   * without webhook processing configured. The webhook service
+   * must reject requests when this value is unavailable.
+   */
+  public get brevoWebhookBearerToken(): string | undefined {
+    return this.values.BREVO_WEBHOOK_BEARER_TOKEN;
+  }
+
   // ---------------------------------------------------------------------------
   // Rate limiting
   // ---------------------------------------------------------------------------
@@ -662,17 +665,11 @@ export class EnvironmentConfig {
   public get rateLimit() {
     return Object.freeze({
       enabled: this.values.RATE_LIMIT_ENABLED,
-
       windowMs: this.values.RATE_LIMIT_WINDOW_MS,
-
       defaultMax: this.values.RATE_LIMIT_DEFAULT_MAX,
-
       authMax: this.values.RATE_LIMIT_AUTH_MAX,
-
       aiMax: this.values.RATE_LIMIT_AI_MAX,
-
       uploadMax: this.values.RATE_LIMIT_UPLOAD_MAX,
-
       keyPrefix: this.values.RATE_LIMIT_KEY_PREFIX,
     });
   }
@@ -696,5 +693,6 @@ export class EnvironmentConfig {
 
 // -----------------------------------------------------------------------------
 // Application-wide validated environment instance
+// -----------------------------------------------------------------------------
 
 export const env = EnvironmentConfig.load();

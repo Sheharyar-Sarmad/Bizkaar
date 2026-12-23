@@ -12,25 +12,6 @@ import {
   type ConnectionHealth,
 } from "./connection.shared";
 
-/**
- * BIZKAAR - KAFKA CONNECTION
- *
- * Lifecycle management for the shared KafkaJS producer and consumer.
- *
- * Responsibilities:
- * - Respect KAFKA_ENABLED: when disabled, nothing ever connects.
- * - Create at most one producer and one consumer, connected explicitly.
- * - Clean up half-open instances when a connection attempt fails.
- * - Provide status and broker health checks.
- * - Provide an idempotent graceful shutdown.
- *
- * IMPORTANT:
- * - Does NOT create a Kafka client. It is owned by KafkaConfig.
- * - Nothing connects at import time.
- * - initialize() connects the producer only. Consumers belong to worker
- *   processes: call connectConsumer() explicitly there, then subscribe/run.
- */
-
 const HEALTH_CHECK_TIMEOUT_MS = 5_000;
 const CONNECT_TIMEOUT_MS = 15_000;
 
@@ -52,6 +33,7 @@ export class KafkaConnection {
   private consumer: Consumer | null = null;
   private consumerConnected = false;
   private consumerPending: Promise<Consumer> | null = null;
+  private consumerGroupId: string | null = null;
 
   private shutdownPromise: Promise<void> | null = null;
   private disabledLogged = false;
@@ -66,9 +48,6 @@ export class KafkaConnection {
     return KafkaConnection.instance;
   }
 
-  /**
-   * True when KAFKA_ENABLED is set and a client was configured.
-   */
   public get isEnabled(): boolean {
     return kafkaConfig.isConfigured;
   }
@@ -77,9 +56,6 @@ export class KafkaConnection {
     return this.shutdownPromise !== null;
   }
 
-  /**
-   * Snapshot of local state. Performs no network I/O.
-   */
   public get status(): KafkaConnectionStatus {
     return Object.freeze({
       enabled: this.isEnabled,
@@ -89,16 +65,16 @@ export class KafkaConnection {
   }
 
   /**
-   * Connects the producer. When Kafka is disabled this is a no-op that
-   * returns "disabled" and never touches the network.
-   *
-   * @throws ConnectionError if enabled and the connection fails.
+   * Initializes the shared producer.
    */
   public async initialize(): Promise<KafkaInitializationStatus> {
     if (!this.isEnabled) {
       if (!this.disabledLogged) {
         this.disabledLogged = true;
-        console.info("[Bizkaar Kafka] Kafka is disabled. Skipping connection.");
+
+        console.info(
+          "[Bizkaar Kafka] Kafka is disabled. Skipping initialization.",
+        );
       }
 
       return "disabled";
@@ -110,10 +86,9 @@ export class KafkaConnection {
   }
 
   /**
-   * Returns the connected producer, connecting it first if needed.
-   * Concurrent callers share one attempt.
+   * Connects or reuses the shared producer.
    *
-   * @throws ConnectionError if Kafka is disabled, shut down, or unreachable.
+   * Concurrent callers share the same connection attempt.
    */
   public async connectProducer(): Promise<Producer> {
     const client = this.requireClient();
@@ -128,36 +103,71 @@ export class KafkaConnection {
       });
     }
 
-    return this.producerPending;
+    const producer = await this.producerPending;
+
+    if (this.isShutDown) {
+      throw this.shutdownError();
+    }
+
+    return producer;
   }
 
   /**
-   * Returns the connected consumer, connecting it first if needed. The caller
-   * is responsible for subscribe() and run().
+   * Connects or reuses the worker consumer.
    *
-   * @throws ConnectionError if Kafka is disabled, shut down, or unreachable.
+   * One consumer group is supported per process instance.
    */
-  public async connectConsumer(): Promise<Consumer> {
+  public async connectConsumer(
+    groupId: string = kafkaConfig.consumerGroupId,
+  ): Promise<Consumer> {
+    const normalizedGroupId = groupId.trim();
+
+    if (!normalizedGroupId) {
+      throw new ConnectionError(
+        "kafka",
+        "KAFKA_INVALID_CONSUMER_GROUP",
+        "Kafka consumer group ID cannot be empty.",
+      );
+    }
+
     const client = this.requireClient();
+
+    if (this.consumerGroupId && this.consumerGroupId !== normalizedGroupId) {
+      throw new ConnectionError(
+        "kafka",
+        "KAFKA_CONSUMER_GROUP_MISMATCH",
+        "This process already owns a different Kafka consumer group.",
+      );
+    }
 
     if (this.consumer && this.consumerConnected) {
       return this.consumer;
     }
 
     if (!this.consumerPending) {
-      this.consumerPending = this.openConsumer(client).finally(() => {
+      this.consumerGroupId = normalizedGroupId;
+
+      this.consumerPending = this.openConsumer(
+        client,
+        normalizedGroupId,
+      ).finally(() => {
         this.consumerPending = null;
       });
     }
 
-    return this.consumerPending;
+    const consumer = await this.consumerPending;
+
+    if (this.isShutDown) {
+      throw this.shutdownError();
+    }
+
+    return consumer;
   }
 
   /**
-   * Probes the brokers with an admin describeCluster call. Never throws.
+   * Checks broker connectivity using an independent admin client.
    *
-   * This opens a short-lived admin session (TLS + SASL) each call, so use it
-   * for health endpoints rather than hot paths.
+   * This verifies broker communication, not consumer-group health.
    */
   public async healthCheck(): Promise<ConnectionHealth> {
     if (!this.isEnabled) {
@@ -184,7 +194,7 @@ export class KafkaConnection {
         service: "kafka",
         status: "unhealthy",
         latencyMs: null,
-        error: "Kafka client is not available.",
+        error: "Kafka client is unavailable.",
       };
     }
 
@@ -193,13 +203,15 @@ export class KafkaConnection {
 
     try {
       await withTimeout(
-        admin.connect().then(() => admin.describeCluster()),
+        admin.connect().then(async () => {
+          await admin.describeCluster();
+        }),
         HEALTH_CHECK_TIMEOUT_MS,
         () =>
           new ConnectionError(
             "kafka",
             "KAFKA_HEALTH_CHECK_TIMEOUT",
-            "Kafka health check timed out.",
+            "Kafka broker health check timed out.",
           ),
       );
 
@@ -226,24 +238,40 @@ export class KafkaConnection {
   }
 
   /**
-   * Gracefully disconnects producer and consumer. Idempotent: repeated calls
-   * return the same promise. Safe when Kafka is disabled or never connected.
+   * Gracefully shuts down all Kafka resources.
+   *
+   * Waits for in-progress connection attempts before
+   * disconnecting resources.
    */
   public shutdown(): Promise<void> {
     if (!this.shutdownPromise) {
-      this.shutdownPromise = this.closeAll();
+      this.shutdownPromise = this.performShutdown();
     }
 
     return this.shutdownPromise;
   }
 
+  private async performShutdown(): Promise<void> {
+    const pendingConnections: Promise<unknown>[] = [];
+
+    if (this.producerPending) {
+      pendingConnections.push(this.producerPending);
+    }
+
+    if (this.consumerPending) {
+      pendingConnections.push(this.consumerPending);
+    }
+
+    // Wait for ongoing connection attempts to settle.
+    await Promise.allSettled(pendingConnections);
+
+    // Disconnect all established Kafka resources.
+    await this.closeAll();
+  }
+
   private requireClient(): Kafka {
     if (this.isShutDown) {
-      throw new ConnectionError(
-        "kafka",
-        "KAFKA_SHUT_DOWN",
-        "Kafka connection has been shut down.",
-      );
+      throw this.shutdownError();
     }
 
     const client = kafkaConfig.getClient();
@@ -252,29 +280,35 @@ export class KafkaConnection {
       throw new ConnectionError(
         "kafka",
         "KAFKA_DISABLED",
-        "Kafka is disabled (KAFKA_ENABLED=false).",
+        "Kafka is disabled or not configured.",
       );
     }
 
     return client;
   }
 
+  private shutdownError(): ConnectionError {
+    return new ConnectionError(
+      "kafka",
+      "KAFKA_SHUT_DOWN",
+      "Kafka connection has been shut down.",
+    );
+  }
+
   private async openProducer(client: Kafka): Promise<Producer> {
-    const producer =
-      this.producer ??
-      client.producer({ allowAutoTopicCreation: false });
+    const producer = client.producer({
+      allowAutoTopicCreation: false,
+    });
 
-    if (!this.producer) {
-      producer.on(producer.events.CONNECT, () => {
-        this.producerConnected = true;
-      });
+    producer.on(producer.events.CONNECT, () => {
+      this.producerConnected = true;
+    });
 
-      producer.on(producer.events.DISCONNECT, () => {
-        this.producerConnected = false;
-      });
+    producer.on(producer.events.DISCONNECT, () => {
+      this.producerConnected = false;
+    });
 
-      this.producer = producer;
-    }
+    this.producer = producer;
 
     try {
       await withTimeout(
@@ -283,7 +317,7 @@ export class KafkaConnection {
         () =>
           new ConnectionError(
             "kafka",
-            "KAFKA_CONNECT_TIMEOUT",
+            "KAFKA_PRODUCER_CONNECT_TIMEOUT",
             "Kafka producer connection timed out.",
           ),
       );
@@ -292,8 +326,10 @@ export class KafkaConnection {
 
       return producer;
     } catch (error) {
-      // Discard the half-open instance so the next attempt starts clean.
-      this.producer = null;
+      if (this.producer === producer) {
+        this.producer = null;
+      }
+
       this.producerConnected = false;
 
       await producer.disconnect().catch((cleanupError: unknown) => {
@@ -307,29 +343,34 @@ export class KafkaConnection {
     }
   }
 
-  private async openConsumer(client: Kafka): Promise<Consumer> {
-    const consumer =
-      this.consumer ??
-      client.consumer({ groupId: kafkaConfig.consumerGroupId });
+  private async openConsumer(
+    client: Kafka,
+    groupId: string,
+  ): Promise<Consumer> {
+    const consumer = client.consumer({
+      groupId,
+      allowAutoTopicCreation: false,
+    });
 
-    if (!this.consumer) {
-      consumer.on(consumer.events.CONNECT, () => {
-        this.consumerConnected = true;
+    this.consumer = consumer;
+
+    consumer.on(consumer.events.CONNECT, () => {
+      this.consumerConnected = true;
+    });
+
+    consumer.on(consumer.events.DISCONNECT, () => {
+      this.consumerConnected = false;
+    });
+
+    consumer.on(consumer.events.CRASH, (event) => {
+      this.consumerConnected = false;
+
+      console.error("[Bizkaar Kafka] Consumer crash detected.", {
+        error: toSafeMessage(event.payload.error),
+        restartRequested: event.payload.restart,
+        groupId,
       });
-
-      consumer.on(consumer.events.DISCONNECT, () => {
-        this.consumerConnected = false;
-      });
-
-      consumer.on(consumer.events.CRASH, (event) => {
-        console.error(
-          "[Bizkaar Kafka] Consumer crashed:",
-          toSafeMessage(event.payload.error),
-        );
-      });
-
-      this.consumer = consumer;
-    }
+    });
 
     try {
       await withTimeout(
@@ -338,7 +379,7 @@ export class KafkaConnection {
         () =>
           new ConnectionError(
             "kafka",
-            "KAFKA_CONNECT_TIMEOUT",
+            "KAFKA_CONSUMER_CONNECT_TIMEOUT",
             "Kafka consumer connection timed out.",
           ),
       );
@@ -347,8 +388,12 @@ export class KafkaConnection {
 
       return consumer;
     } catch (error) {
-      this.consumer = null;
+      if (this.consumer === consumer) {
+        this.consumer = null;
+      }
+
       this.consumerConnected = false;
+      this.consumerGroupId = null;
 
       await consumer.disconnect().catch((cleanupError: unknown) => {
         console.warn(
@@ -367,9 +412,11 @@ export class KafkaConnection {
 
     this.producer = null;
     this.consumer = null;
+    this.consumerGroupId = null;
 
     const results = await Promise.allSettled([
       producer ? producer.disconnect() : Promise.resolve(),
+
       consumer ? consumer.disconnect() : Promise.resolve(),
     ]);
 
@@ -392,7 +439,7 @@ export class KafkaConnection {
     }
 
     if (producer || consumer) {
-      console.info("[Bizkaar Kafka] Disconnected.");
+      console.info("[Bizkaar Kafka] All Kafka connections disconnected.");
     }
   }
 

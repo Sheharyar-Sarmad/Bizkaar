@@ -3,29 +3,34 @@ import "server-only";
 /**
  * BIZKAAR - CONNECTION SHARED PRIMITIVES
  *
- * Small helpers shared by the database, Redis and Kafka connection managers.
+ * Shared utilities for infrastructure connection managers.
  *
- * IMPORTANT:
- * - No connection is created here.
- * - No configuration lives here.
+ * Responsibilities:
+ * - Common connection types.
+ * - Sanitized connection errors.
+ * - Safe timeout handling.
+ * - Performance measurements.
+ *
+ * No connections are created here.
  */
 
-export type ConnectionServiceName = "database" | "redis" | "kafka";
+export type ConnectionServiceName =
+  | "database"
+  | "redis"
+  | "kafka";
 
-export type ConnectionHealthStatus = "healthy" | "unhealthy" | "disabled";
+export type ConnectionHealthStatus =
+  | "healthy"
+  | "unhealthy"
+  | "disabled";
 
 export interface ConnectionHealth {
   readonly service: ConnectionServiceName;
   readonly status: ConnectionHealthStatus;
-  /** Round-trip time of the probe in milliseconds, or null if no probe ran. */
   readonly latencyMs: number | null;
-  /** Sanitized failure description. Never contains credentials. */
   readonly error?: string;
 }
 
-/**
- * Structured error thrown by all connection managers.
- */
 export class ConnectionError extends Error {
   public readonly service: ConnectionServiceName;
   public readonly code: string;
@@ -37,6 +42,7 @@ export class ConnectionError extends Error {
     options?: { cause?: unknown },
   ) {
     super(message, options);
+
     this.name = "ConnectionError";
     this.service = service;
     this.code = code;
@@ -44,8 +50,10 @@ export class ConnectionError extends Error {
 }
 
 /**
- * Produces a log-safe message from an unknown error.
- * Redacts `user:password@` segments that may appear in URLs.
+ * Sanitizes errors before logging.
+ *
+ * Never intentionally exposes credentials embedded
+ * in connection URLs.
  */
 export function toSafeMessage(error: unknown): string {
   const raw =
@@ -56,34 +64,66 @@ export function toSafeMessage(error: unknown): string {
         : "Unknown error";
 
   return raw
-    .replace(/\/\/[^/\s:@]+:[^/\s@]*@/g, "//***:***@")
+    .replace(
+      /\/\/[^/\s:@]+:[^/\s@]*@/g,
+      "//***:***@",
+    )
+    .replace(
+      /(password|passwd|secret|api[_-]?key)=([^&\s]+)/gi,
+      "$1=***",
+    )
     .slice(0, 300);
 }
 
 /**
- * Rejects with the error from `onTimeout` if `promise` does not settle in time.
+ * Executes an operation with a bounded wait time.
+ *
+ * Important:
+ * Promise.race does not cancel the underlying operation.
+ * Callers must perform resource cleanup when a timeout occurs.
  */
 export async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   onTimeout: () => Error,
 ): Promise<T> {
+  if (
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
+  ) {
+    throw new ConnectionError(
+      "kafka",
+      "INVALID_TIMEOUT",
+      "Timeout must be a positive finite number.",
+    );
+  }
+
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+    timer = setTimeout(() => {
+      reject(onTimeout());
+    }, timeoutMs);
   });
 
   try {
-    return await Promise.race([promise, timeout]);
+    return await Promise.race([
+      promise,
+      timeout,
+    ]);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 
 /**
- * Milliseconds elapsed since `startedAt` (from performance.now()).
+ * Calculates elapsed time using a monotonic clock.
  */
 export function elapsedMs(startedAt: number): number {
-  return Math.round(performance.now() - startedAt);
+  return Math.max(
+    0,
+    Math.round(performance.now() - startedAt),
+  );
 }

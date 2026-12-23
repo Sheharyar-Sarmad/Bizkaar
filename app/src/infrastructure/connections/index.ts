@@ -4,26 +4,21 @@ import { databaseConnection } from "./database.connection";
 import { kafkaConnection } from "./kafka.connection";
 import { redisConnection } from "./redis.connection";
 
-/**
- * BIZKAAR - INFRASTRUCTURE CONNECTIONS
- *
- * Public entry point for connection lifecycle management.
- *
- * IMPORTANT:
- * - Importing this module connects to nothing.
- * - brevo.connection.ts is intentionally not exported here (out of scope).
- */
-
 export { databaseConnection } from "./database.connection";
+
 export type {
   DatabaseConnection,
   DatabasePoolStats,
 } from "./database.connection";
 
 export { redisConnection } from "./redis.connection";
-export type { RedisConnection } from "./redis.connection";
+
+export type {
+  RedisConnection,
+} from "./redis.connection";
 
 export { kafkaConnection } from "./kafka.connection";
+
 export type {
   KafkaConnection,
   KafkaConnectionStatus,
@@ -31,6 +26,7 @@ export type {
 } from "./kafka.connection";
 
 export { ConnectionError } from "./connection.shared";
+
 export type {
   ConnectionHealth,
   ConnectionHealthStatus,
@@ -38,10 +34,9 @@ export type {
 } from "./connection.shared";
 
 /**
- * Explicitly initializes all connections in parallel.
- * Kafka is skipped (not connected) when disabled.
+ * Initializes infrastructure connections concurrently.
  *
- * @throws AggregateError listing every failed connection.
+ * Kafka initialization is skipped when disabled.
  */
 export async function initializeConnections(): Promise<void> {
   const results = await Promise.allSettled([
@@ -50,14 +45,16 @@ export async function initializeConnections(): Promise<void> {
     kafkaConnection.initialize(),
   ]);
 
-  throwIfAnyRejected(results, "Failed to initialize infrastructure connections.");
+  throwIfAnyRejected(
+    results,
+    "Failed to initialize infrastructure connections.",
+  );
 }
 
 /**
- * Gracefully shuts down all connections. Idempotent.
- * Call on process termination only, never per request.
+ * Shuts down infrastructure connections concurrently.
  *
- * @throws AggregateError listing every failed shutdown.
+ * Safe to call repeatedly.
  */
 export async function shutdownConnections(): Promise<void> {
   const results = await Promise.allSettled([
@@ -66,7 +63,10 @@ export async function shutdownConnections(): Promise<void> {
     kafkaConnection.shutdown(),
   ]);
 
-  throwIfAnyRejected(results, "Failed to shut down infrastructure connections.");
+  throwIfAnyRejected(
+    results,
+    "Failed to shut down infrastructure connections.",
+  );
 }
 
 function throwIfAnyRejected(
@@ -78,9 +78,12 @@ function throwIfAnyRejected(
       (result): result is PromiseRejectedResult =>
         result.status === "rejected",
     )
-    .map((result) => result.reason as unknown);
+    .map((result) => result.reason);
 
   if (reasons.length > 0) {
-    throw new AggregateError(reasons, message);
+    throw new AggregateError(
+      reasons,
+      message,
+    );
   }
 }

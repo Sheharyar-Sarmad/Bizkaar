@@ -1,7 +1,11 @@
-
 import "server-only";
 
-import { Kafka, logLevel, type SASLOptions } from "kafkajs";
+import {
+  Kafka,
+  logLevel,
+  type SASLOptions,
+} from "kafkajs";
+
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -10,21 +14,20 @@ import { env } from "@/config/env";
 /**
  * BIZKAAR - KAFKA CONFIGURATION
  *
- * Centralized KafkaJS client configuration.
+ * Centralized KafkaJS configuration.
  *
  * Responsibilities:
- * - Initialize KafkaJS.
- * - Configure broker connections.
- * - Configure SASL authentication.
- * - Configure TLS certificates.
- * - Expose the Kafka client.
+ * - Broker configuration.
+ * - TLS configuration.
+ * - SASL authentication.
+ * - KafkaJS client creation.
  *
- * IMPORTANT:
- * - Credentials are loaded from validated environment variables.
- * - This module is server-side only.
- * - No producers or consumers are created here.
- * - Connection lifecycle is managed separately.
+ * No producer or consumer is created here.
+ * Connection lifecycle is managed by KafkaConnection.
  */
+
+const KAFKA_CONNECTION_TIMEOUT_MS = 10_000;
+const KAFKA_REQUEST_TIMEOUT_MS = 30_000;
 
 export class KafkaConfig {
   private static instance: KafkaConfig | null = null;
@@ -40,12 +43,6 @@ export class KafkaConfig {
 
     const configuration = env.kafka;
 
-    if (!configuration.caCertPath) {
-      throw new Error(
-        "Kafka CA certificate path is missing.",
-      );
-    }
-
     if (
       !configuration.username ||
       !configuration.password ||
@@ -56,21 +53,17 @@ export class KafkaConfig {
       );
     }
 
-    const certificatePath = resolve(
-      process.cwd(),
-      configuration.caCertPath,
-    );
-
-    let caCertificate: string;
-
-    try {
-      caCertificate = readFileSync(
-        certificatePath,
-        "utf8",
-      );
-    } catch {
+    if (
+      configuration.brokers.some(
+        (broker) =>
+          !broker.includes(":") ||
+          !Number.isInteger(
+            Number(broker.slice(broker.lastIndexOf(":") + 1)),
+          ),
+      )
+    ) {
       throw new Error(
-        `Unable to read Kafka CA certificate at: ${certificatePath}`,
+        "Every Kafka broker must include a valid host and port.",
       );
     }
 
@@ -80,16 +73,60 @@ export class KafkaConfig {
       password: configuration.password,
     };
 
+    let ssl:
+      | {
+          rejectUnauthorized: boolean;
+          ca: string[];
+        }
+      | undefined;
+
+    if (configuration.ssl) {
+      if (!configuration.caCertPath) {
+        throw new Error(
+          "Kafka TLS is enabled, but the CA certificate path is missing.",
+        );
+      }
+
+      const certificatePath = resolve(
+        process.cwd(),
+        configuration.caCertPath,
+      );
+
+      let caCertificate: string;
+
+      try {
+        caCertificate = readFileSync(
+          certificatePath,
+          "utf8",
+        );
+      } catch {
+        throw new Error(
+          `Unable to read Kafka CA certificate at: ${certificatePath}`,
+        );
+      }
+
+      if (!caCertificate.includes("-----BEGIN CERTIFICATE-----")) {
+        throw new Error(
+          "The Kafka CA certificate does not contain a valid PEM certificate.",
+        );
+      }
+
+      ssl = {
+        rejectUnauthorized: true,
+        ca: [caCertificate],
+      };
+    }
+
     this.client = new Kafka({
       clientId: configuration.clientId,
       brokers: [...configuration.brokers],
 
-      ssl: {
-        rejectUnauthorized: true,
-        ca: [caCertificate],
-      },
+      ssl,
 
       sasl,
+
+      connectionTimeout: KAFKA_CONNECTION_TIMEOUT_MS,
+      requestTimeout: KAFKA_REQUEST_TIMEOUT_MS,
 
       logLevel: logLevel.ERROR,
 
@@ -102,9 +139,6 @@ export class KafkaConfig {
     Object.freeze(this);
   }
 
-  /**
-   * Returns the application-wide Kafka configuration.
-   */
   public static getInstance(): KafkaConfig {
     if (!KafkaConfig.instance) {
       KafkaConfig.instance = new KafkaConfig();
@@ -113,38 +147,24 @@ export class KafkaConfig {
     return KafkaConfig.instance;
   }
 
-  /**
-   * Returns the configured KafkaJS client.
-   *
-   * Returns null when Kafka is disabled.
-   */
   public getClient(): Kafka | null {
     return this.client;
   }
 
   /**
-   * Indicates whether Kafka is enabled and configured.
+   * Indicates whether Kafka is configured.
    *
-   * This does not guarantee broker connectivity.
+   * Does not prove live broker connectivity.
    */
   public get isConfigured(): boolean {
     return this.client !== null;
   }
 
-  /**
-   * Returns the configured consumer group ID.
-   */
   public get consumerGroupId(): string {
     return env.kafka.consumerGroupId;
   }
 }
 
-/**
- * Application-wide Kafka configuration instance.
- */
 export const kafkaConfig = KafkaConfig.getInstance();
 
-/**
- * Configured KafkaJS client.
- */
 export const kafkaClient = kafkaConfig.getClient();
