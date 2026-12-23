@@ -648,3 +648,490 @@ BEGIN
     );
 END;
 $$;
+
+
+BEGIN;
+
+-- ============================================================
+-- BIZKAAR TENANT FOUNDATION
+-- PostgreSQL / Neon
+--
+-- Tables:
+--   1. tenant_business_categories
+--   2. tenants
+--   3. tenant_accounts
+--   4. subscription_plans
+--   5. tenant_subscriptions
+--
+-- Existing dependency:
+--   public.admin_accounts
+--
+-- Category thumbnails:
+--   Cloudinary HTTPS URL stored in thumbnail_url.
+-- ============================================================
+
+
+-- ============================================================
+-- 1. TENANT BUSINESS CATEGORIES
+-- Platform Super Admin manages the category catalog.
+-- ============================================================
+
+CREATE TABLE public.tenant_business_categories (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    name VARCHAR(150) NOT NULL,
+    slug VARCHAR(160) NOT NULL,
+    description TEXT,
+
+    thumbnail_url TEXT,
+
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    display_order INTEGER NOT NULL DEFAULT 0,
+
+    created_by_admin_id UUID
+        REFERENCES public.admin_accounts(id)
+        ON DELETE SET NULL,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT tenant_business_categories_name_not_empty
+        CHECK (LENGTH(TRIM(name)) > 0),
+
+    CONSTRAINT tenant_business_categories_slug_valid
+        CHECK (
+            slug = LOWER(slug)
+            AND slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
+        ),
+
+    CONSTRAINT tenant_business_categories_display_order_valid
+        CHECK (display_order >= 0),
+
+    CONSTRAINT tenant_business_categories_thumbnail_url_valid
+        CHECK (
+            thumbnail_url IS NULL
+            OR LENGTH(TRIM(thumbnail_url)) > 0
+        )
+);
+
+CREATE UNIQUE INDEX tenant_business_categories_slug_unique_idx
+    ON public.tenant_business_categories (slug);
+
+CREATE INDEX tenant_business_categories_active_order_idx
+    ON public.tenant_business_categories (display_order)
+    WHERE is_active = TRUE;
+
+CREATE INDEX tenant_business_categories_created_by_admin_idx
+    ON public.tenant_business_categories (created_by_admin_id)
+    WHERE created_by_admin_id IS NOT NULL;
+
+
+-- ============================================================
+-- 2. TENANTS
+-- Represents a business organization / workspace.
+-- ============================================================
+
+CREATE TABLE public.tenants (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    name VARCHAR(150) NOT NULL,
+    legal_name VARCHAR(200),
+
+    slug VARCHAR(160) NOT NULL,
+
+    business_category_id UUID NOT NULL,
+
+    timezone VARCHAR(100) NOT NULL DEFAULT 'Asia/Karachi',
+    locale VARCHAR(20) NOT NULL DEFAULT 'en',
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT tenants_name_not_empty
+        CHECK (LENGTH(TRIM(name)) > 0),
+
+    CONSTRAINT tenants_slug_valid
+        CHECK (
+            slug = LOWER(slug)
+            AND slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
+        ),
+
+    CONSTRAINT tenants_timezone_not_empty
+        CHECK (LENGTH(TRIM(timezone)) > 0),
+
+    CONSTRAINT tenants_locale_not_empty
+        CHECK (LENGTH(TRIM(locale)) > 0),
+
+    CONSTRAINT tenants_business_category_fk
+        FOREIGN KEY (business_category_id)
+        REFERENCES public.tenant_business_categories(id)
+        ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX tenants_slug_unique_idx
+    ON public.tenants (slug);
+
+CREATE INDEX tenants_business_category_idx
+    ON public.tenants (business_category_id);
+
+CREATE INDEX tenants_created_at_idx
+    ON public.tenants (created_at DESC);
+
+
+-- ============================================================
+-- 3. TENANT ACCOUNTS
+-- Represents the tenant's Bizkaar platform account.
+-- ============================================================
+
+CREATE TABLE public.tenant_accounts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    tenant_id UUID NOT NULL,
+
+    account_status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+
+    created_by_admin_id UUID,
+
+    activated_at TIMESTAMPTZ,
+    suspended_at TIMESTAMPTZ,
+    closed_at TIMESTAMPTZ,
+
+    status_reason TEXT,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT tenant_accounts_tenant_unique
+        UNIQUE (tenant_id),
+
+    CONSTRAINT tenant_accounts_tenant_fk
+        FOREIGN KEY (tenant_id)
+        REFERENCES public.tenants(id)
+        ON DELETE RESTRICT,
+
+    CONSTRAINT tenant_accounts_admin_fk
+        FOREIGN KEY (created_by_admin_id)
+        REFERENCES public.admin_accounts(id)
+        ON DELETE SET NULL,
+
+    CONSTRAINT tenant_accounts_status_valid
+        CHECK (
+            account_status IN (
+                'PENDING',
+                'ACTIVE',
+                'SUSPENDED',
+                'CLOSED'
+            )
+        ),
+
+    CONSTRAINT tenant_accounts_reason_valid
+        CHECK (
+            status_reason IS NULL
+            OR LENGTH(TRIM(status_reason)) > 0
+        ),
+
+    CONSTRAINT tenant_accounts_activation_valid
+        CHECK (
+            activated_at IS NULL
+            OR activated_at >= created_at
+        ),
+
+    CONSTRAINT tenant_accounts_suspension_valid
+        CHECK (
+            suspended_at IS NULL
+            OR suspended_at >= created_at
+        ),
+
+    CONSTRAINT tenant_accounts_closure_valid
+        CHECK (
+            closed_at IS NULL
+            OR closed_at >= created_at
+        )
+);
+
+CREATE INDEX tenant_accounts_status_idx
+    ON public.tenant_accounts (account_status);
+
+CREATE INDEX tenant_accounts_created_at_idx
+    ON public.tenant_accounts (created_at DESC);
+
+CREATE INDEX tenant_accounts_admin_idx
+    ON public.tenant_accounts (created_by_admin_id)
+    WHERE created_by_admin_id IS NOT NULL;
+
+
+-- ============================================================
+-- 4. SUBSCRIPTION PLANS
+-- Super Admin creates and manages subscription plans.
+-- ============================================================
+
+CREATE TABLE public.subscription_plans (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    name VARCHAR(150) NOT NULL,
+    slug VARCHAR(160) NOT NULL,
+    description TEXT,
+
+    price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    currency VARCHAR(3) NOT NULL DEFAULT 'PKR',
+
+    billing_interval VARCHAR(20) NOT NULL,
+    billing_interval_count INTEGER NOT NULL DEFAULT 1,
+
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    is_public BOOLEAN NOT NULL DEFAULT TRUE,
+
+    display_order INTEGER NOT NULL DEFAULT 0,
+
+    created_by_admin_id UUID
+        REFERENCES public.admin_accounts(id)
+        ON DELETE SET NULL,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT subscription_plans_name_not_empty
+        CHECK (LENGTH(TRIM(name)) > 0),
+
+    CONSTRAINT subscription_plans_slug_valid
+        CHECK (
+            slug = LOWER(slug)
+            AND slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
+        ),
+
+    CONSTRAINT subscription_plans_price_valid
+        CHECK (price >= 0),
+
+    CONSTRAINT subscription_plans_currency_valid
+        CHECK (currency ~ '^[A-Z]{3}$'),
+
+    CONSTRAINT subscription_plans_interval_valid
+        CHECK (
+            billing_interval IN (
+                'MONTHLY',
+                'YEARLY',
+                'ONE_TIME'
+            )
+        ),
+
+    CONSTRAINT subscription_plans_interval_count_valid
+        CHECK (billing_interval_count > 0),
+
+    CONSTRAINT subscription_plans_display_order_valid
+        CHECK (display_order >= 0)
+);
+
+CREATE UNIQUE INDEX subscription_plans_slug_unique_idx
+    ON public.subscription_plans (slug);
+
+CREATE INDEX subscription_plans_public_active_idx
+    ON public.subscription_plans (display_order)
+    WHERE is_active = TRUE AND is_public = TRUE;
+
+CREATE INDEX subscription_plans_created_by_admin_idx
+    ON public.subscription_plans (created_by_admin_id)
+    WHERE created_by_admin_id IS NOT NULL;
+
+
+-- ============================================================
+-- 5. TENANT SUBSCRIPTIONS
+-- Stores current and historical tenant subscriptions.
+-- ============================================================
+
+CREATE TABLE public.tenant_subscriptions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    tenant_id UUID NOT NULL,
+    plan_id UUID NOT NULL,
+
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+
+    -- Commercial terms captured at subscription creation.
+    price_snapshot NUMERIC(12, 2) NOT NULL,
+    currency_snapshot VARCHAR(3) NOT NULL,
+
+    billing_interval_snapshot VARCHAR(20) NOT NULL,
+    billing_interval_count_snapshot INTEGER NOT NULL,
+
+    current_period_start TIMESTAMPTZ,
+    current_period_end TIMESTAMPTZ,
+
+    trial_start TIMESTAMPTZ,
+    trial_end TIMESTAMPTZ,
+
+    activated_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ,
+    ended_at TIMESTAMPTZ,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT tenant_subscriptions_tenant_fk
+        FOREIGN KEY (tenant_id)
+        REFERENCES public.tenants(id)
+        ON DELETE RESTRICT,
+
+    CONSTRAINT tenant_subscriptions_plan_fk
+        FOREIGN KEY (plan_id)
+        REFERENCES public.subscription_plans(id)
+        ON DELETE RESTRICT,
+
+    CONSTRAINT tenant_subscriptions_status_valid
+        CHECK (
+            status IN (
+                'PENDING',
+                'TRIALING',
+                'ACTIVE',
+                'PAST_DUE',
+                'CANCELLED',
+                'EXPIRED'
+            )
+        ),
+
+    CONSTRAINT tenant_subscriptions_price_valid
+        CHECK (price_snapshot >= 0),
+
+    CONSTRAINT tenant_subscriptions_currency_valid
+        CHECK (currency_snapshot ~ '^[A-Z]{3}$'),
+
+    CONSTRAINT tenant_subscriptions_interval_valid
+        CHECK (
+            billing_interval_snapshot IN (
+                'MONTHLY',
+                'YEARLY',
+                'ONE_TIME'
+            )
+        ),
+
+    CONSTRAINT tenant_subscriptions_interval_count_valid
+        CHECK (billing_interval_count_snapshot > 0),
+
+    CONSTRAINT tenant_subscriptions_period_valid
+        CHECK (
+            current_period_end IS NULL
+            OR current_period_start IS NULL
+            OR current_period_end > current_period_start
+        ),
+
+    CONSTRAINT tenant_subscriptions_trial_valid
+        CHECK (
+            trial_end IS NULL
+            OR trial_start IS NULL
+            OR trial_end > trial_start
+        )
+);
+
+CREATE INDEX tenant_subscriptions_tenant_created_idx
+    ON public.tenant_subscriptions (tenant_id, created_at DESC);
+
+CREATE INDEX tenant_subscriptions_status_idx
+    ON public.tenant_subscriptions (status);
+
+CREATE INDEX tenant_subscriptions_plan_idx
+    ON public.tenant_subscriptions (plan_id);
+
+-- Only one ongoing subscription per tenant.
+CREATE UNIQUE INDEX tenant_subscriptions_one_active_idx
+    ON public.tenant_subscriptions (tenant_id)
+    WHERE status IN ('TRIALING', 'ACTIVE', 'PAST_DUE');
+
+
+-- ============================================================
+-- 6. UPDATED_AT AUTOMATION
+-- Automatically updates updated_at on row modification.
+-- ============================================================
+
+CREATE OR REPLACE FUNCTION public.set_bizkaar_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER tenant_business_categories_updated_at_trigger
+BEFORE UPDATE ON public.tenant_business_categories
+FOR EACH ROW
+EXECUTE FUNCTION public.set_bizkaar_updated_at();
+
+CREATE TRIGGER tenants_updated_at_trigger
+BEFORE UPDATE ON public.tenants
+FOR EACH ROW
+EXECUTE FUNCTION public.set_bizkaar_updated_at();
+
+CREATE TRIGGER tenant_accounts_updated_at_trigger
+BEFORE UPDATE ON public.tenant_accounts
+FOR EACH ROW
+EXECUTE FUNCTION public.set_bizkaar_updated_at();
+
+CREATE TRIGGER subscription_plans_updated_at_trigger
+BEFORE UPDATE ON public.subscription_plans
+FOR EACH ROW
+EXECUTE FUNCTION public.set_bizkaar_updated_at();
+
+CREATE TRIGGER tenant_subscriptions_updated_at_trigger
+BEFORE UPDATE ON public.tenant_subscriptions
+FOR EACH ROW
+EXECUTE FUNCTION public.set_bizkaar_updated_at();
+
+
+-- ============================================================
+-- 7. DATABASE DOCUMENTATION
+-- ============================================================
+
+COMMENT ON TABLE public.tenant_business_categories IS
+    'Platform-managed business category catalog. Category thumbnails are hosted on Cloudinary.';
+
+COMMENT ON COLUMN public.tenant_business_categories.thumbnail_url IS
+    'Cloudinary HTTPS URL for the category thumbnail image.';
+
+COMMENT ON TABLE public.tenants IS
+    'Business organizations and tenant workspaces within Bizkaar.';
+
+COMMENT ON TABLE public.tenant_accounts IS
+    'Platform-level account lifecycle records belonging to tenants.';
+
+COMMENT ON TABLE public.subscription_plans IS
+    'Subscription plans created and managed by Bizkaar platform administrators.';
+
+COMMENT ON TABLE public.tenant_subscriptions IS
+    'Tenant subscription lifecycle and historical commercial terms.';
+
+COMMENT ON COLUMN public.tenant_subscriptions.price_snapshot IS
+    'Agreed subscription price captured when the subscription is created.';
+
+COMMENT ON COLUMN public.tenant_subscriptions.currency_snapshot IS
+    'Currency agreed at subscription creation.';
+
+COMMIT;
+
+BEGIN;
+
+CREATE OR REPLACE FUNCTION public.notify_admin_notification_created()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    PERFORM pg_notify(
+        'admin_notifications',
+        json_build_object(
+            'admin_id', NEW.admin_id,
+            'notification_id', NEW.id
+        )::text
+    );
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS admin_notifications_created_trigger
+ON public.admin_notifications;
+
+CREATE TRIGGER admin_notifications_created_trigger
+AFTER INSERT ON public.admin_notifications
+FOR EACH ROW
+EXECUTE FUNCTION public.notify_admin_notification_created();
+
+COMMIT;

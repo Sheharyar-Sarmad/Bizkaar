@@ -27,6 +27,11 @@ export const metadata: Metadata = {
   },
   description:
     "Bizkaar is an intelligent business management platform that connects your operations, people, inventory, customers, and financial workflows.",
+  icons: {
+    icon: "/logo.webp",
+    shortcut: "/logo.webp",
+    apple: "/logo.webp",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
