@@ -27,7 +27,7 @@ export const ADMIN_ROUTES = {
 
   // Tenant-specific management
   tenantSubscriptions: `${BASE}/subscriptions`,
-  tenantAccounts: `${BASE}/tenant-accounts`,
+  tenantAccounts: `${BASE}/tenants`,
 
   // Administration
   adminAccounts: `${BASE}/admin-accounts`,

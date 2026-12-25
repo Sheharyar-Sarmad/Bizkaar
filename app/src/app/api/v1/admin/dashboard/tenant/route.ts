@@ -1,5 +1,4 @@
-
-import "server-only";
+﻿import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
@@ -11,63 +10,105 @@ import {
   HTTP_HEADERS,
 } from "@/lib/api";
 
+import { tenantService } from "@/modules/platform-admin-tenants";
+
 import {
-  platformAdminService,
-  PlatformAdminError,
-} from "@/modules/platform-admin-foundation";
+  createTenantSchema,
+} from "@/modules/platform-admin-tenants/schemas/create-tenant.schema";
 
-import type { PageQuery } from "@/modules/platform-admin-foundation";
+import {
+  authenticatePlatformAdmin,
+} from "@/modules/platform-admin-tenants/infrastructure/auth/platform-admin-session";
 
-const tenantCreateSchema = z.object({
-  name: z.string().trim().min(2).max(150),
-  legal_name: z.string().trim().max(200).nullable().optional(),
-  slug: z.string().trim().min(2).max(160),
-  business_category_id: z.string().uuid(),
-  timezone: z.string().trim().min(1).max(100).optional(),
-  locale: z.string().trim().min(1).max(20).optional(),
+const tenantListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(10),
+  search: z.string().trim().max(150).optional(),
+  sortBy: z.enum(["name", "created_at"]).default("created_at"),
+  sortOrder: z.enum(["asc", "desc"]).default("desc"),
+  accountStatus: z.enum([
+    "PENDING",
+    "ACTIVE",
+    "SUSPENDED",
+    "CLOSED",
+  ]).optional(),
+  businessCategoryId: z.string().uuid().optional(),
 }).strict();
 
-function getPageQuery(request: NextRequest): PageQuery {
-  const params = request.nextUrl.searchParams;
-
+function privateHeaders() {
   return {
-    page: Number(params.get("page") ?? 1),
-    limit: Number(params.get("limit") ?? 10),
-    search: params.get("search") ?? undefined,
-    sortOrder:
-      params.get("sortOrder") === "asc" ? "asc" : "desc",
+    [HTTP_HEADERS.CACHE_CONTROL]: "no-store, private",
   };
 }
 
+function unauthorizedResponse() {
+  return NextResponse.json(
+    errorResponse(
+      "Administrator authentication is required.",
+      HTTP_STATUS.UNAUTHORIZED,
+    ),
+    {
+      status: HTTP_STATUS.UNAUTHORIZED,
+      headers: privateHeaders(),
+    },
+  );
+}
+
 function handleError(error: unknown) {
-  console.error("[Platform Admin Tenants]", error);
+  console.error("[Platform Admin Tenants API]", error);
 
-  if (error instanceof PlatformAdminError) {
-    const status =
-      error.code === "NOT_FOUND"
-        ? HTTP_STATUS.NOT_FOUND
-        : error.code === "CONFLICT"
-          ? HTTP_STATUS.CONFLICT
-          : HTTP_STATUS.UNPROCESSABLE_CONTENT;
+  const code =
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error
+      ? String(error.code)
+      : "";
 
+  const message =
+    error instanceof Error
+      ? error.message
+      : "Unable to process the tenant request.";
+
+  if (
+    code === "TENANT_NOT_FOUND" ||
+    code === "NOT_FOUND"
+  ) {
     return NextResponse.json(
-      errorResponse(error.message, status),
-      { status },
+      errorResponse("Tenant not found.", HTTP_STATUS.NOT_FOUND),
+      {
+        status: HTTP_STATUS.NOT_FOUND,
+        headers: privateHeaders(),
+      },
     );
   }
 
   if (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === "23505"
+    code === "TENANT_CONFLICT" ||
+    code === "CONFLICT" ||
+    code === "23505"
   ) {
     return NextResponse.json(
       errorResponse(
         "A tenant with these details already exists.",
         HTTP_STATUS.CONFLICT,
       ),
-      { status: HTTP_STATUS.CONFLICT },
+      {
+        status: HTTP_STATUS.CONFLICT,
+        headers: privateHeaders(),
+      },
+    );
+  }
+
+  if (
+    code === "TENANT_VALIDATION_ERROR" ||
+    code === "VALIDATION_ERROR"
+  ) {
+    return NextResponse.json(
+      errorResponse(message, HTTP_STATUS.UNPROCESSABLE_CONTENT),
+      {
+        status: HTTP_STATUS.UNPROCESSABLE_CONTENT,
+        headers: privateHeaders(),
+      },
     );
   }
 
@@ -76,15 +117,44 @@ function handleError(error: unknown) {
       "Unable to process the tenant request.",
       HTTP_STATUS.INTERNAL_SERVER_ERROR,
     ),
-    { status: HTTP_STATUS.INTERNAL_SERVER_ERROR },
+    {
+      status: HTTP_STATUS.INTERNAL_SERVER_ERROR,
+      headers: privateHeaders(),
+    },
   );
 }
 
 export async function GET(request: NextRequest) {
   try {
-    const query = getPageQuery(request);
+    const admin = await authenticatePlatformAdmin(request);
 
-    const result = await platformAdminService.listTenants(query);
+    if (!admin) {
+      return unauthorizedResponse();
+    }
+
+    const validation = tenantListQuerySchema.safeParse(
+      Object.fromEntries(request.nextUrl.searchParams.entries()),
+    );
+
+    if (!validation.success) {
+      return NextResponse.json(
+        errorResponse(
+          "Invalid tenant query.",
+          HTTP_STATUS.UNPROCESSABLE_CONTENT,
+          validation.error.issues.map((issue) => ({
+            field: issue.path.join("."),
+            message: issue.message,
+            code: issue.code,
+          })),
+        ),
+        {
+          status: HTTP_STATUS.UNPROCESSABLE_CONTENT,
+          headers: privateHeaders(),
+        },
+      );
+    }
+
+    const result = await tenantService.list(validation.data);
 
     return NextResponse.json(
       successResponse(
@@ -94,9 +164,7 @@ export async function GET(request: NextRequest) {
       ),
       {
         status: HTTP_STATUS.OK,
-        headers: {
-          [HTTP_HEADERS.CACHE_CONTROL]: "no-store, private",
-        },
+        headers: privateHeaders(),
       },
     );
   } catch (error) {
@@ -106,8 +174,30 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body: unknown = await request.json();
-    const validation = tenantCreateSchema.safeParse(body);
+    const admin = await authenticatePlatformAdmin(request);
+
+    if (!admin) {
+      return unauthorizedResponse();
+    }
+
+    let body: unknown;
+
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        errorResponse(
+          "Request body must contain valid JSON.",
+          HTTP_STATUS.BAD_REQUEST,
+        ),
+        {
+          status: HTTP_STATUS.BAD_REQUEST,
+          headers: privateHeaders(),
+        },
+      );
+    }
+
+    const validation = createTenantSchema.safeParse(body);
 
     if (!validation.success) {
       return NextResponse.json(
@@ -120,13 +210,17 @@ export async function POST(request: NextRequest) {
             code: issue.code,
           })),
         ),
-        { status: HTTP_STATUS.UNPROCESSABLE_CONTENT },
+        {
+          status: HTTP_STATUS.UNPROCESSABLE_CONTENT,
+          headers: privateHeaders(),
+        },
       );
     }
 
-    const result = await platformAdminService.createTenant(
-      validation.data,
-    );
+    const result = await tenantService.create({
+      ...validation.data,
+      created_by_admin_id: admin.accountId,
+    });
 
     return NextResponse.json(
       successResponse(
@@ -136,9 +230,7 @@ export async function POST(request: NextRequest) {
       ),
       {
         status: HTTP_STATUS.CREATED,
-        headers: {
-          [HTTP_HEADERS.CACHE_CONTROL]: "no-store, private",
-        },
+        headers: privateHeaders(),
       },
     );
   } catch (error) {

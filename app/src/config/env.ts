@@ -104,9 +104,6 @@ const environmentSchema = z
 
     KAFKA_CA_CERT_PATH: optionalString,
 
-    // AI service
-    AI_SERVICE_URL: z.string().url(),
-
     // Cloudinary
     CLOUDINARY_CLOUD_NAME: optionalString,
 
@@ -532,15 +529,7 @@ export class EnvironmentConfig {
         kafka.KAFKA_CA_CERT_PATH,
     );
   }
-
-  // ---------------------------------------------------------------------------
-  // AI service
-  // ---------------------------------------------------------------------------
-
-  public get aiServiceUrl() {
-    return this.values.AI_SERVICE_URL;
-  }
-
+  
   // ---------------------------------------------------------------------------
   // Cloudinary
   // ---------------------------------------------------------------------------

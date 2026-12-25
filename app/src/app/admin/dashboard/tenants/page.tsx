@@ -1,16 +1,21 @@
-import type { Metadata } from "next";
-import TenantTable from "@/modules/platform-admin-foundation/components/tenants/TenantTable";
+﻿import type { Metadata } from "next";
 
-export const metadata: Metadata = { title: "Tenants" };
+import { TenantTable } from "@/modules/platform-admin-tenants/components/tenants/tenant-table";
+
+export const metadata: Metadata = {
+  title: "Tenants | Bizkaar Platform Admin",
+  description:
+    "Manage registered businesses, review tenant accounts, and inspect tenant profiles across Bizkaar.",
+  robots: {
+    index: false,
+    follow: false,
+  },
+};
 
 export default function TenantsPage() {
   return (
-    <div className="mx-auto w-full max-w-7xl space-y-6 p-4 sm:p-6 lg:p-8">
-      <header>
-        <h1 className="font-heading text-2xl font-semibold tracking-tight">Tenants</h1>
-        <p className="mt-1 text-sm text-muted-foreground">Businesses registered on Bizkaar.</p>
-      </header>
+    <main className="mx-auto w-full min-w-0 max-w-7xl space-y-6 p-4 sm:p-6 lg:p-8">
       <TenantTable />
-    </div>
+    </main>
   );
 }

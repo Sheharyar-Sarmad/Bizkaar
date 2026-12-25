@@ -1135,3 +1135,136 @@ FOR EACH ROW
 EXECUTE FUNCTION public.notify_admin_notification_created();
 
 COMMIT;
+
+
+-- ============================================================
+-- BIZKAAR TENANT MEMBERSHIPS
+-- Tenant owners, administrators and members.
+-- ============================================================
+
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS public.tenant_memberships (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    tenant_id UUID NOT NULL,
+
+    clerk_user_id VARCHAR(255),
+
+    email VARCHAR(255) NOT NULL,
+
+    first_name VARCHAR(100),
+    last_name VARCHAR(100),
+
+    role VARCHAR(20) NOT NULL DEFAULT 'MEMBER',
+
+    status VARCHAR(20) NOT NULL DEFAULT 'INVITED',
+
+    clerk_invitation_id VARCHAR(255),
+
+    invited_by_admin_id UUID,
+
+    invited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    accepted_at TIMESTAMPTZ,
+
+    suspended_at TIMESTAMPTZ,
+    removed_at TIMESTAMPTZ,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT tenant_memberships_tenant_fk
+        FOREIGN KEY (tenant_id)
+        REFERENCES public.tenants(id)
+        ON DELETE RESTRICT,
+
+    CONSTRAINT tenant_memberships_admin_fk
+        FOREIGN KEY (invited_by_admin_id)
+        REFERENCES public.admin_accounts(id)
+        ON DELETE SET NULL,
+
+    CONSTRAINT tenant_memberships_email_not_empty
+        CHECK (LENGTH(TRIM(email)) > 0),
+
+    CONSTRAINT tenant_memberships_role_valid
+        CHECK (role IN ('OWNER', 'ADMIN', 'MEMBER')),
+
+    CONSTRAINT tenant_memberships_status_valid
+        CHECK (
+            status IN (
+                'INVITED',
+                'ACTIVE',
+                'SUSPENDED',
+                'REMOVED'
+            )
+        ),
+
+    CONSTRAINT tenant_memberships_accepted_at_valid
+        CHECK (
+            accepted_at IS NULL
+            OR accepted_at >= invited_at
+        ),
+
+    CONSTRAINT tenant_memberships_suspended_at_valid
+        CHECK (
+            suspended_at IS NULL
+            OR suspended_at >= created_at
+        ),
+
+    CONSTRAINT tenant_memberships_removed_at_valid
+        CHECK (
+            removed_at IS NULL
+            OR removed_at >= created_at
+        )
+);
+
+-- Prevent duplicate membership invitations for the same email
+-- inside one tenant, including case variations.
+CREATE UNIQUE INDEX IF NOT EXISTS tenant_memberships_tenant_email_unique_idx
+    ON public.tenant_memberships (tenant_id, LOWER(email));
+
+-- A Clerk identity can only have one membership per tenant.
+CREATE UNIQUE INDEX IF NOT EXISTS tenant_memberships_clerk_user_unique_idx
+    ON public.tenant_memberships (tenant_id, clerk_user_id)
+    WHERE clerk_user_id IS NOT NULL;
+
+-- Clerk invitation IDs must not be duplicated.
+CREATE UNIQUE INDEX IF NOT EXISTS tenant_memberships_invitation_unique_idx
+    ON public.tenant_memberships (clerk_invitation_id)
+    WHERE clerk_invitation_id IS NOT NULL;
+
+-- Only one non-removed OWNER per tenant.
+CREATE UNIQUE INDEX IF NOT EXISTS tenant_memberships_single_owner_idx
+    ON public.tenant_memberships (tenant_id)
+    WHERE role = 'OWNER' AND status <> 'REMOVED';
+
+-- Common authorization and tenant-member queries.
+CREATE INDEX IF NOT EXISTS tenant_memberships_tenant_status_idx
+    ON public.tenant_memberships (tenant_id, status);
+
+CREATE INDEX IF NOT EXISTS tenant_memberships_tenant_role_idx
+    ON public.tenant_memberships (tenant_id, role);
+
+CREATE INDEX IF NOT EXISTS tenant_memberships_clerk_user_idx
+    ON public.tenant_memberships (clerk_user_id)
+    WHERE clerk_user_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS tenant_memberships_created_at_idx
+    ON public.tenant_memberships (created_at DESC);
+
+COMMENT ON TABLE public.tenant_memberships IS
+    'Tenant-level identity membership, ownership and role assignments.';
+
+COMMENT ON COLUMN public.tenant_memberships.clerk_user_id IS
+    'Verified Clerk user ID linked after identity verification.';
+
+COMMENT ON COLUMN public.tenant_memberships.clerk_invitation_id IS
+    'Clerk invitation identifier used to correlate owner/member invitations.';
+
+COMMENT ON COLUMN public.tenant_memberships.role IS
+    'Tenant-level role: OWNER, ADMIN or MEMBER.';
+
+COMMENT ON COLUMN public.tenant_memberships.status IS
+    'Membership lifecycle: INVITED, ACTIVE, SUSPENDED or REMOVED.';
+
+COMMIT;
